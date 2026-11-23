@@ -12,6 +12,8 @@
 //  - gh: open pull requests with their checks, and the ones merged in the last half day.
 //  - the tracker, only where reading it is free: GitHub Issues (gh) and local markdown
 //    (.scratch/*/issues/*.md). Other trackers add nothing here.
+// On GitHub Issues, every other open issue is listed under the cards, each with buttons that
+// mark it ready for an agent or decline it (closed as not planned, labelled wontfix).
 // An issue is tied to a branch and pull request by its handle in commit subjects and titles.
 //
 // Without `props.folder` it follows the focused pane's repository.
@@ -25,6 +27,13 @@ const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "�
 const MERGED_FOR = 12 * 3600000;
 const MERGED_SHOWN = 4;
 const READY_SHOWN = 5;
+// What a repository's board is drawn from, kept per repository so switching spaces shows the
+// last reading at once (and, through localStorage, after a restart) while a fresh one loads.
+const KEPT = ["status", "branches", "open", "merged", "tracker", "cfg", "setUp", "base", "checked"];
+const EMPTY = () => ({ status: { issues: {} }, branches: [], open: [], merged: [], tracker: {}, cfg: configOf({}), setUp: undefined, base: undefined, checked: 0 });
+// The mattpocock triage roles an open issue carries one of; on GitHub each is a label of that name.
+const TRIAGE = ["needs-triage", "needs-info", "ready-for-agent", "ready-for-human"];
+const TRIAGE_NAMES = { "needs-triage": "Needs triage", "needs-info": "Needs info", "ready-for-agent": "Ready", "ready-for-human": "Needs you" };
 
 // Same defaults as the plugin's work-status hook: keep the two in step.
 const DEFAULTS = {
@@ -33,6 +42,7 @@ const DEFAULTS = {
 };
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function configOf(own) {
+  own ??= {};
   const tracker = own.tracker ?? "github";
   const prefix = own.prefix ?? (DEFAULTS[tracker] ?? DEFAULTS.github).prefix;
   let base = DEFAULTS[tracker];
@@ -84,8 +94,8 @@ function priorityRank(text) {
 
 export default class WorkBoard extends View {
   init(_props, cx) {
-    this.status = { issues: {} }; this.branches = []; this.open = []; this.merged = []; this.tracker = {};
-    this.error = null; this.root = null; this.cfg = configOf({});
+    Object.assign(this, EMPTY());
+    this.error = null; this.root = null; this.kept = {};
     this.refresh(cx, true);
     // git and local files are cheap; GitHub goes on the slower beat.
     cx.timer.every(15000, (cx) => this.refresh(cx, false));
@@ -114,6 +124,18 @@ export default class WorkBoard extends View {
   }
   label(key) { return `${this.cfg.prefix}${key}`; }
 
+  keep(root) {
+    const snap = Object.fromEntries(KEPT.map((k) => [k, this[k]]));
+    this.kept[root] = snap;
+    try { localStorage.setItem(`board:${root}`, JSON.stringify(snap)); } catch { /* a convenience only */ }
+  }
+  restore(root) {
+    let snap = this.kept[root];
+    if (!snap) try { snap = JSON.parse(localStorage.getItem(`board:${root}`) || "null"); } catch { snap = null; }
+    Object.assign(this, EMPTY(), snap ?? {});
+    return Boolean(snap);
+  }
+
   watch(dir, cx) {
     if (this.watched === dir) return;
     this.watched = dir;
@@ -138,15 +160,17 @@ export default class WorkBoard extends View {
   // Ready issues and titles from trackers that cost nothing to read.
   async readTracker(root, github) {
     const { tracker, ready } = this.cfg;
-    // GitHub is read on the slow beat only: a fast beat keeps the last list.
-    if (tracker === "github" && !github) return;
     if (tracker === "github") {
-      const r = await exec("gh", ["issue", "list", "--state", "open", "--limit", "100", "--json", "number,title,labels,createdAt"], { cwd: root }).catch(() => null);
+      if (!github) return; // Read on the slower beat; keep the last list until then.
+      const r = await exec("gh", ["issue", "list", "--state", "open", "--limit", "100", "--json", "number,title,labels,createdAt,assignees,url"], { cwd: root }).catch(() => null);
       if (r?.code !== 0) return;
       const out = {};
       for (const i of JSON.parse(r.stdout)) {
         const labels = (i.labels ?? []).map((l) => l.name);
-        out[String(i.number)] = { title: i.title, ready: Boolean(ready) && labels.includes(ready), priority: priorityRank(labels.join(" ")), created: i.createdAt };
+        out[String(i.number)] = {
+          title: i.title, ready: Boolean(ready) && labels.includes(ready), priority: priorityRank(labels.join(" ")), created: i.createdAt,
+          labels, assigned: (i.assignees ?? []).length > 0, url: i.url,
+        };
       }
       this.tracker = out;
     } else if (tracker === "local") {
@@ -169,10 +193,11 @@ export default class WorkBoard extends View {
   }
 
   refresh(cx, github) {
-    if (this.loading) return;
+    // The 60s GitHub tick lands on a 15s tick that is still running: keep it for the next one.
+    if (this.loading) { if (github) this.githubDue = true; return; }
+    if (this.githubDue) { github = true; this.githubDue = false; }
     const cwd = this.folder();
     if (!cwd) return;
-    this.asked = cwd;
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
@@ -180,11 +205,15 @@ export default class WorkBoard extends View {
         const common = await exec("git", [...READ, "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
         if (common.code !== 0) { this.error = "Not a git repository"; this.root = null; return; }
         const root = common.stdout.trim().replace(/\/\.git\/?$/, "");
-        if (root !== this.root) { this.status = { issues: {} }; this.branches = []; this.open = []; this.merged = []; this.tracker = {}; this.setUp = null; this.loaded = null; this.error = null; github = true; }
-        this.root = root;
+        if (root !== this.root) {
+          if (this.root) this.keep(this.root);
+          // A kept reading counts as loaded: it shows at once while a fresh one runs.
+          this.loaded = this.restore(root) ? root : null; this.error = null; github = true;
+          this.root = root; cx.notify();
+        }
         const own = await readTextFile(`${root}/.claude/work-board.json`).then((t) => (t ? JSON.parse(t) : {})).catch(() => ({}));
         this.cfg = configOf(own);
-        this.setUp = await readTextFile(`${root}/docs/agents/issue-tracker.md`).then((text) => text != null).catch(() => false);
+        this.setUp = await readTextFile(`${root}/docs/agents/issue-tracker.md`).then((t) => t != null).catch(() => false);
         // Known to be set up: draw the loading state now, while git and gh are still running.
         cx.notify();
         const git = (args) => exec("git", [...READ, ...args], { cwd: root });
@@ -236,9 +265,86 @@ export default class WorkBoard extends View {
         }
         await this.readTracker(root, github);
         this.error = null; this.checked = Date.now(); this.loaded = root;
+        this.keep(root);
       } catch (e) { this.error = String(e); }
-      finally { this.loading = false; cx.notify(); }
+      finally {
+        this.loading = false; cx.notify();
+        // The focus moved to another folder while this ran: read that one now.
+        if (this.folder() !== cwd) this.refresh(cx, false);
+      }
     });
+  }
+
+  // Marks a GitHub issue ready for an agent, or declines it, then reads the tracker again.
+  // The row changes at once; a failed gh call puts it back on the next read.
+  act(key, what, cx) {
+    const issue = this.tracker[key];
+    if (!issue || this.busy?.[key]) return;
+    (this.busy ??= {})[key] = what;
+    this.confirm = null;
+    const ready = this.cfg.ready || "ready-for-agent", root = this.root;
+    const others = issue.labels.filter((l) => TRIAGE.includes(l) && l !== ready);
+    cx.spawn(async (cx) => {
+      let r;
+      if (what === "ready") {
+        r = await exec("gh", ["issue", "edit", key, "--add-label", ready, ...others.flatMap((l) => ["--remove-label", l])], { cwd: root }).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (r.code === 0) { issue.ready = true; issue.labels = [...issue.labels.filter((l) => !others.includes(l)), ready]; }
+      } else {
+        r = await exec("gh", ["issue", "close", key, "--reason", "not planned", "--comment", "Declined from the Herdr work board."], { cwd: root }).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (r.code === 0) {
+          // The label is the repo's record of a no; a repo without it still has the issue closed.
+          const all = issue.labels.filter((l) => TRIAGE.includes(l));
+          await exec("gh", ["issue", "edit", key, "--add-label", this.cfg.declined || "wontfix", ...all.flatMap((l) => ["--remove-label", l])], { cwd: root }).catch(() => null);
+          delete this.tracker[key];
+        }
+      }
+      this.actError = r.code === 0 ? null : `${this.label(key)}: ${(r.stderr || r.stdout || "gh failed").trim().split("\n").pop()}`;
+      delete this.busy[key];
+      cx.notify();
+      this.refresh(cx, true);
+    });
+  }
+
+  // Open issues not on a card: by priority, then newest.
+  backlog(shown) {
+    return Object.entries(this.tracker).filter(([k]) => !shown.has(k))
+      .sort(([ka, a], [kb, b]) => a.priority - b.priority || byKey(kb, ka));
+  }
+
+  // An open issue nobody is on, as a card: its title in full, its triage state and labels, and
+  // on hover the buttons that mark it ready or decline it.
+  issueCard([key, i], t) {
+    const id = key.replace(/[^a-z0-9]/gi, "-"), busy = this.busy?.[key], confirming = this.confirm === key;
+    const role = i.labels.find((l) => TRIAGE.includes(l));
+    const state = i.assigned ? "In progress" : TRIAGE_NAMES[role] ?? "Open";
+    const color = i.assigned ? t.working : role === "ready-for-agent" ? t.done : role === "ready-for-human" ? t.blocked : role === "needs-info" ? t.idle : t.dim;
+    // priority:medium, area:auth → "medium · auth"; the type and triage labels say nothing new here.
+    const tags = i.labels.filter((l) => /^(priority|area):/.test(l)).map((l) => l.split(":")[1]);
+    const shown = this.hovered === key || confirming || Boolean(busy);
+    const button = (bid, text, danger, onClick) => div().id(bid).flex_none().h(20).px(8).flex().items_center().rounded(4).border_1()
+      .border_color(danger ? t.blocked : t.border).text_size(11).text_color(danger ? t.blocked : t.muted).cursor_pointer().hover((s) => s.bg(t.raised))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); }).child(text);
+    return v_flex().id(`backlog-${id}`).flex_none().p(10).gap(5).rounded(8).bg(t.surface).border_1().border_color(confirming ? t.blocked : t.border)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_hover((over, cx) => { if (over) this.hovered = key; else if (this.hovered === key) this.hovered = null; cx.notify(); })
+      .on_click((_e, cx) => { cx.spawn(async () => { await exec("open", [i.url]).catch(() => null); }); })
+      .child(h_flex().gap(8).items_start()
+        .child(div().flex_none().font_semibold().text_color(t.muted).child(this.label(key)))
+        .child(div().flex_1().min_w(0).font_semibold().child(i.title)))
+      // A fixed-height line, so the buttons appearing on hover move nothing.
+      .child(h_flex().h(20).gap(6).items_center()
+        .child(div().w(12).flex_none().text_color(color).child("●"))
+        .child(div().flex_none().text_color(color).child(state))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tags.join(" · ")))
+        .when(Boolean(busy), (el) => el.child(div().flex_none().text_color(t.dim).frames(SPIN, 90)))
+        .when(shown && !busy && !i.ready && !confirming, (el) => el.child(button(`ready-${id}`, "Ready", false, (cx) => this.act(key, "ready", cx))))
+        .when(shown && !busy, (el) => el.child(button(`decline-${id}`, confirming ? "Decline?" : "Decline", confirming, (cx) => {
+          if (confirming) return this.act(key, "decline", cx);
+          this.confirm = key; cx.notify();
+          // A second click within a few seconds declines; otherwise the button goes back.
+          cx.timer.after(4000, (cx) => { if (this.confirm === key) { this.confirm = null; cx.notify(); } });
+        }))));
   }
 
   // One card per issue in flight, the most pressing first.
@@ -356,13 +462,14 @@ export default class WorkBoard extends View {
   }
 
   render(cx) {
-    // A different folder (another pane or space) loads at once, not on the next timer beat.
-    const cwd = this.folder();
-    if (cwd && cwd !== this.asked && !this.loading) this.refresh(cx, false);
+    // Live data changed what is focused: follow it now rather than on the next tick.
+    const folder = this.folder();
+    if (folder !== this.lastFolder) { this.lastFolder = folder; this.refresh(cx, false); }
     const t = theme(), now = Date.now(), cards = this.cards(now);
     const live = cards.filter((c) => c.rank < 5);
     const merged = cards.filter((c) => c.rank === 5).sort((a, b) => Date.parse(b.merged.mergedAt) - Date.parse(a.merged.mergedAt)).slice(0, MERGED_SHOWN);
     const name = this.root ? this.root.split("/").pop() : "";
+    const backlog = this.cfg.tracker === "github" ? this.backlog(new Set(cards.map((c) => c.key))) : [];
     // First load of this repository (not the background refreshes): a spinner, not "Nothing in flight".
     const first = !this.error && this.setUp !== false && this.loaded !== this.root && (this.loading || !this.root);
     const empty = this.error || (!this.root && !this.loading ? "No folder"
@@ -381,6 +488,9 @@ export default class WorkBoard extends View {
           .child(div().child(this.root ? "Loading work…" : "Finding repository…"))))
         .when(!first && !live.length, (el) => el.child(div().p(8).text_color(t.dim).child(empty)))
         .when(merged.length > 0, (el) => el.child(div().flex_none().pt(4).px(2).text_size(11).text_color(t.dim).child("Merged")).child(v_flex().flex_none().children(merged.map((c) => this.mergedRow(c, t)))))
+        .when(backlog.length > 0, (el) => el.child(div().flex_none().pt(4).px(2).text_size(11).text_color(t.dim).child(`Open issues · ${backlog.length}`))
+          .children(backlog.map((e) => this.issueCard(e, t))))
+        .when(Boolean(this.actError), (el) => el.child(div().flex_none().px(2).text_size(11).text_color(t.blocked).child(this.actError)))
         .when(Boolean(this.github), (el) => el.child(div().flex_none().px(2).text_size(11).text_color(t.dim).child(this.github))));
   }
 }
