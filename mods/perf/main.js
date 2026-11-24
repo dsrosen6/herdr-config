@@ -113,11 +113,11 @@ export default class Perf extends View {
     const pressureText = ram ? `${ram.pressure}%` : "—";
 
     if (props()?.bar) {
-      const chip = (id, label, pct, color, tip) => h_flex().id(id).gap(5).items_center().when(Boolean(tip), (el) => el.tooltip(tip))
+      const chip = (id, label, pct, color, tip) => h_flex().id(id).flex_none().gap(5).items_center().when(Boolean(tip), (el) => el.tooltip(tip))
         .child(div().text_color(t.dim).child(label))
         .child(div().relative().w(28).h(4).rounded(2).bg(t.raised)
           .when((pct ?? 0) > 0, (el) => el.child(div().absolute().left(0).top(0).bottom(0).rounded(2).w(`${Math.max(Math.min(pct, 100), 2)}%`).bg(color))))
-        .child(div().text_color(pct == null ? t.dim : color).child(pct == null ? "—" : `${Math.round(pct)}%`));
+        .child(div().w(30).flex_none().text_color(pct == null ? t.dim : color).child(pct == null ? "—" : `${Math.round(pct)}%`));
       return h_flex().size_full().pr(14).gap(14).items_center().justify_end().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8)
         .child(chip("cpu", "CPU", cpu?.pct, cpuColor, cpuTip))
         .child(chip("ram", "RAM", ram?.pct, ramColor, ramTip));
