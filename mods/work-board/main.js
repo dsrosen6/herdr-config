@@ -369,7 +369,11 @@ export default class WorkBoard extends View {
 
     const t = theme(), out = [];
     for (const r of Object.values(rows)) {
-      const running = r.agents.filter((a) => a.state === "running").sort((a, b) => (a.since < b.since ? 1 : -1))[0];
+      // An agent started before the issue's pull request merged is over, whatever its stop event
+      // left behind: one that never reported idle must not hide the merge.
+      const mergedAt = r.merged ? Date.parse(r.merged.mergedAt) : -Infinity;
+      const running = r.agents.filter((a) => a.state === "running" && Date.parse(a.since) >= mergedAt)
+        .sort((a, b) => (a.since < b.since ? 1 : -1))[0];
       const last = r.agents.slice().sort((a, b) => (a.since < b.since ? 1 : -1))[0];
       const b = r.branch;
       let stage, color, rank, detail = "", spin = false;

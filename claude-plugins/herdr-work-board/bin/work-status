@@ -163,10 +163,15 @@ class Store:
             self.lock.close()
 
 
+# A background agent's id is its name between an "a" and a hex suffix: a155-qa-f009bd9377c05339.
+AGENT_ID = re.compile(r"^a(.+)-[0-9a-f]{8,}$")
+
+
 def names_in(payload):
-    """Every field a stop or idle event might name its agent in."""
-    return [v for k in ("teammate_name", "agent_name", "name", "agent_type", "subagent_type", "agent_id")
-            if isinstance(v := payload.get(k), str)]
+    """Every field a stop or idle event might name its agent in, and the name inside an agent id."""
+    names = [v for k in ("teammate_name", "teammate_id", "agent_name", "name", "agent_type", "subagent_type", "agent_id")
+             if isinstance(v := payload.get(k), str)]
+    return names + [m.group(1) for n in names if (m := AGENT_ID.match(n))]
 
 
 def board_for(cwd):
