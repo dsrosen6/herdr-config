@@ -2,12 +2,10 @@
 // Claude Code session. Readings come from the herdr-usage-bridge Claude Code
 // mod: ~/.cache/claude-usage/<terminal>.json, each window kept by its kind.
 // The 5-hour bar carries a pace tick at how much of the window's time has passed.
-// A third bar shows the focused agent's context window, from that terminal's
-// own reading; empty (same height) when no Claude agent has the focus.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, layout, home, watchFolder, focused, agents, props, run } from "herdr";
+import { theme, layout, home, watchFolder, props, run } from "herdr";
 import * as fs from "fs/promises";
 
 const FIVE_HOURS = 5 * 3600000;
@@ -88,22 +86,9 @@ function meter(row, found, now) {
   return { label, pct, note, resets, pace, weekly: kind === "seven_day" };
 }
 
-const tokens = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`);
-
-// The focused agent's context fill: its terminal's reading, or an empty bar.
-function contextMeter(reading, agent) {
-  const label = "Context";
-  if (!agent) return { label, pct: null, note: "No agent focused" };
-  const c = reading?.context;
-  if (!c?.window) return { label, pct: null, note: "No reading for this agent" };
-  if (c.percent == null) return { label, pct: 0, note: `0 / ${tokens(c.window)} tokens`, context: true };
-  return { label, pct: clamp(c.percent), note: `${tokens(c.tokens ?? 0)} / ${tokens(c.window)} tokens`, context: true };
-}
-
 // Weekly: yellow from 80%, red from 90%. 5-hour: on or behind pace is the theme's quiet
 // color; ahead by up to 10 points: yellow; further: red.
 function paceColor(t, m) {
-  if (m.context) return m.pct < 50 ? t.muted : m.pct < 80 ? t.ansi3 : t.ansi1;
   if (m.weekly) return m.pct < 80 ? t.muted : m.pct < 90 ? t.ansi3 : t.ansi1;
   if (m.pct == null || m.pace == null) return t.muted;
   const ahead = m.pct - m.pace;
@@ -149,15 +134,6 @@ export default class Usage extends View {
     return null;
   }
 
-  // The agent with the keyboard (a pane's or an agent block's), and its reading.
-  focusedContext() {
-    const f = focused();
-    const address = f?.terminal ?? f?.agent;
-    const agent = address ? agents().find((a) => a.address === address) : null;
-    const reading = agent ? this.readings.find((r) => (r.terminal ?? r.file) === agent.address) : null;
-    return contextMeter(reading, agent);
-  }
-
   bar(m, t, h) {
     const pct = m.pct ?? 0;
     return div().relative().flex_1().min_w(0).h(h).rounded(h / 2).bg(t.raised)
@@ -190,13 +166,13 @@ export default class Usage extends View {
     return h_flex().id(`line-${m.label}`).h(20).gap(8).items_center().when(Boolean(m.note), (el) => el.tooltip(m.note))
       .child(div().w(52).flex_none().text_size(12).text_color(t.muted).child(m.label))
       .child(this.bar(m, t, 5))
-      .child(div().w(34).flex_none().flex().justify_end().text_size(12).text_color(m.pct == null ? t.dim : m.context ? paceColor(t, m) : t.muted)
+      .child(div().w(34).flex_none().flex().justify_end().text_size(12).text_color(m.pct == null ? t.dim : t.muted)
         .child(m.pct == null ? "—" : `${Math.round(m.pct)}%`));
   }
 
   render() {
     const t = theme();
-    const meters = [...ROWS.map((row) => meter(row, this.pick(row), this.now)), this.focusedContext()];
+    const meters = [...ROWS.map((row) => meter(row, this.pick(row), this.now))];
     if (narrow()) {
       return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).items_center().justify_center().gap(10)
         .children(meters.map((m) => this.compact(m, t)));
