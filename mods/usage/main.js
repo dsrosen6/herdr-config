@@ -1,7 +1,7 @@
 // Claude usage limits: 5H and 7D, from the newest reading of any
 // Claude Code session. Readings come from the herdr-usage-bridge Claude Code
 // mod: ~/.cache/claude-usage/<terminal>.json, each window kept by its kind.
-// The bars carry a pace tick at how much of the window's time has passed.
+// The 5-hour bar carries a pace tick at how much of the window's time has passed.
 // A third bar shows the focused agent's context window, from that terminal's
 // own reading; empty (same height) when no Claude agent has the focus.
 
@@ -163,7 +163,7 @@ export default class Usage extends View {
     return div().relative().flex_1().min_w(0).h(h).rounded(h / 2).bg(t.raised)
       .when(pct > 0, (el) => el.child(div().absolute().left(0).top(0).bottom(0).rounded(h / 2)
         .w(`${Math.max(pct, 2)}%`).bg(paceColor(t, m))))
-      .when(m.pace != null, (el) => el.child(div().absolute().top(-2).h(h + 4).w(2).rounded(1)
+      .when(m.pace != null && !m.weekly, (el) => el.child(div().absolute().top(-2).h(h + 4).w(2).rounded(1)
         .left(`${m.pace}%`).bg(t.foreground)));
   }
 
