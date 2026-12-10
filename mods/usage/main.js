@@ -85,7 +85,7 @@ function meter(row, found, now) {
   const resets = `resets on ${DAYS[at.getDay()]} ${clock(at, true)}`;
   const note = `${resets} · ${span(reset - now)} left`;
   const pace = duration ? clamp((1 - (reset - now) / duration) * 100) : null;
-  return { label, pct, note, resets, pace };
+  return { label, pct, note, resets, pace, weekly: kind === "seven_day" };
 }
 
 const tokens = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`);
@@ -100,9 +100,11 @@ function contextMeter(reading, agent) {
   return { label, pct: clamp(c.percent), note: `${tokens(c.tokens ?? 0)} / ${tokens(c.window)} tokens`, context: true };
 }
 
-// On or behind pace: the theme's quiet color. Ahead by up to 10 points: yellow; further: red.
+// Weekly: yellow from 80%, red from 90%. 5-hour: on or behind pace is the theme's quiet
+// color; ahead by up to 10 points: yellow; further: red.
 function paceColor(t, m) {
   if (m.context) return m.pct < 50 ? t.muted : m.pct < 80 ? t.ansi3 : t.ansi1;
+  if (m.weekly) return m.pct < 80 ? t.muted : m.pct < 90 ? t.ansi3 : t.ansi1;
   if (m.pct == null || m.pace == null) return t.muted;
   const ahead = m.pct - m.pace;
   return ahead <= 0 ? t.muted : ahead <= 10 ? t.ansi3 : t.ansi1;
