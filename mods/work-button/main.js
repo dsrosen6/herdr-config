@@ -1,7 +1,6 @@
 // The tab bar's "Work" button, beside Files and Changes: it opens the work-board panel (the
 // issues in flight) in the right-hand panel. It shows only while the active space is working
-// in a repository set up with the mattpocock skills (docs/agents/issue-tracker.md); elsewhere
-// its block is 0px wide.
+// in a repository whose origin is on GitHub; elsewhere its block is 0px wide.
 //
 // It sits in its own block to the right of the shipped `tabs` bar, so that bar stays Herdr's
 // and keeps its updates. The layout needs two things (layouts/my-main.json has both): this
@@ -10,7 +9,7 @@
 
 import { View, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, run, theme, layout, exec, readTextFile } from "herdr";
+import { spaces, panes, run, theme, layout, exec } from "herdr";
 
 const WIDTH = 78;
 const RECHECK_MS = 30000;
@@ -43,13 +42,10 @@ export default class WorkButton extends View {
     });
   }
 
-  // Whether cwd is in a repository with docs/agents/issue-tracker.md (readTextFile gives null
-  // for a missing file).
+  // Whether cwd is in a repository whose origin remote is on GitHub.
   async check(cwd) {
-    const r = await exec("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd }).catch(() => null);
-    const root = r?.code === 0 ? r.stdout.trim().replace(/\/\.git\/?$/, "") : null;
-    if (!root) return false;
-    return readTextFile(`${root}/docs/agents/issue-tracker.md`).then((text) => text != null).catch(() => false);
+    const r = await exec("git", ["--no-optional-locks", "remote", "get-url", "origin"], { cwd }).catch(() => null);
+    return r?.code === 0 && /github\.com[:/]/.test(r.stdout);
   }
 
   // Unknown folders count as no until git and the file system have answered; the answer redraws.

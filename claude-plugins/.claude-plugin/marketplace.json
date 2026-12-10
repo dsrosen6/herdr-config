@@ -7,10 +7,6 @@
     {
       "name": "herdr-usage-bridge",
       "source": "./herdr-usage-bridge"
-    },
-    {
-      "name": "herdr-work-board",
-      "source": "./herdr-work-board"
     }
   ]
 }

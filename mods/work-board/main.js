@@ -1,59 +1,60 @@
-// Work board: the issues being worked right now in a repository, one card each, with the stage
-// each is really at (Building, QA sweep, Waiting on you, Pull request open, Merged), then the
-// issues queued for this session and the tracker's ready issues behind them. An issue with an
-// open pull request shows its CI and a button that opens it in the browser.
+// Work board: a repository's GitHub issues, read straight from GitHub. The issues being worked
+// show as cards with the stage each is really at, then every other open issue with buttons to
+// mark it ready for an agent or decline it, and last, folded, the issues closed in the last half day.
 //
-// Works in any repository set up with the mattpocock skills (docs/agents/issue-tracker.md).
-// Its .claude/work-board.json says how issues are named; the init-herdr-work-panel skill of the
-// herdr-work-board Claude Code plugin writes it. Sources:
-//  - <repo>/.claude/local/work-status.json, kept by that plugin's hooks: which agent is on an
-//    issue, its title, what is queued, what waits on the person.
-//  - git: each branch's commits ahead of the base branch, whether it is pushed, its worktree.
-//  - gh: open pull requests with their checks, and the ones merged in the last half day.
-//  - the tracker, only where reading it is free: GitHub Issues (gh) and local markdown
-//    (.scratch/*/issues/*.md). Other trackers add nothing here.
-// On GitHub Issues, every other open issue is listed under the cards, each with buttons that
-// mark it ready for an agent or decline it (closed as not planned, labelled wontfix).
-// An issue is tied to a branch and pull request by its handle in commit subjects and titles.
+// GitHub is the record. One GraphQL call reads open issues (labels, linked branches, the pull
+// requests that close them, with CI and review), recently closed issues and recent pull
+// requests. An issue is worked when it has a branch: one linked on GitHub (`gh issue develop`),
+// a branch whose name carries its number (`12-fix-login`, `fix/12-login`), or a pull request
+// that closes it or comes from such a branch. Closed means done, whatever the local state.
+//
+// Agents come from Herdr itself: a pane whose branch is one of an issue's branches puts its
+// agent's status on the card (working, waiting on you). When such an agent stops working, the
+// board asks GitHub again at once.
 //
 // Without `props.folder` it follows the focused pane's repository.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, props, run } from "herdr";
+import { spaces, panes, focused, exec, theme, props, run, window } from "herdr";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MERGED_FOR = 12 * 3600000;
-const MERGED_SHOWN = 4;
-const READY_SHOWN = 5;
-// What a repository's board is drawn from, kept per repository so switching spaces shows the
-// last reading at once (and, through localStorage, after a restart) while a fresh one loads.
-const KEPT = ["status", "branches", "open", "merged", "tracker", "cfg", "setUp", "base", "checked"];
-const EMPTY = () => ({ status: { issues: {} }, branches: [], open: [], merged: [], tracker: {}, cfg: configOf({}), setUp: undefined, base: undefined, checked: 0 });
-// The mattpocock triage roles an open issue carries one of; on GitHub each is a label of that name.
+const DONE_FOR = 12 * 3600000;
+const DONE_SHOWN = 6;
+const GITHUB_MS = 30000;
+const LOCAL_MS = 10000;
+const READY = "ready-for-agent";
+const DECLINED = "wontfix";
+// The mattpocock triage roles an open issue carries one of, as labels of that name.
 const TRIAGE = ["needs-triage", "needs-info", "ready-for-agent", "ready-for-human"];
 const TRIAGE_NAMES = { "needs-triage": "Needs triage", "needs-info": "Needs info", "ready-for-agent": "Ready", "ready-for-human": "Needs you" };
+// A branch named for an issue: `12-fix-login`, `fix/12-login`, `issue-12`, `gh-12`.
+const BRANCH_ISSUE = /^(?:[^/]+\/)*(?:issue-|gh-)?(\d+)(?:[-_]|$)/i;
+// What a repository's board is drawn from, kept per repository so switching spaces shows the
+// last reading at once (and, through localStorage, after a restart) while a fresh one loads.
+const KEPT = ["repo", "open", "closed", "prs", "branches", "trees", "checked"];
+const EMPTY = () => ({ repo: null, open: [], closed: [], prs: [], branches: [], trees: {}, checked: 0 });
 
-// Same defaults as the plugin's work-status hook: keep the two in step.
-const DEFAULTS = {
-  github: { prefix: "#", ref: "#(\\d+)", agent: "(?:issue-?|gh-?|#)?(\\d+)" },
-  local: { prefix: "", ref: "\\b([a-z0-9][a-z0-9-]*)/(\\d{2})\\b", agent: "([a-z0-9][a-z0-9-]*?)-(\\d{2})(?=[-_ ]|$)" },
-};
-const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-function configOf(own) {
-  own ??= {};
-  const tracker = own.tracker ?? "github";
-  const prefix = own.prefix ?? (DEFAULTS[tracker] ?? DEFAULTS.github).prefix;
-  let base = DEFAULTS[tracker];
-  if (!base) {
-    const p = escape(prefix.replace(/-$/, ""));
-    base = { prefix, ref: `\\b${p}-?(\\d+)\\b`, agent: `${p}-?(\\d+)(?=[-_ ]|$)` };
+const QUERY = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    open: issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...I } }
+    closed: issues(states: CLOSED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...I closedAt stateReason } }
+    prs: pullRequests(first: 30, states: [OPEN, MERGED], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...P } }
   }
-  return { ...base, ...own, tracker, skip_branches: own.skip_branches ?? [] };
 }
-const keyOf = (m) => m.slice(1).filter((g) => g != null).join("/").toLowerCase();
-const byKey = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+fragment I on Issue {
+  number title url createdAt
+  labels(first: 20) { nodes { name } }
+  assignees(first: 5) { totalCount }
+  linkedBranches(first: 5) { nodes { ref { name } } }
+  closedByPullRequestsReferences(first: 5, includeClosedPrs: true) { nodes { ...P } }
+}
+fragment P on PullRequest {
+  number title url isDraft state mergedAt headRefName reviewDecision
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 50) { nodes {
+    __typename ... on CheckRun { status conclusion } ... on StatusContext { state } } } } } } }
+}`;
 
 function span(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
@@ -62,29 +63,31 @@ function span(ms) {
   return m < 1 ? "just now" : `${m}m`;
 }
 
-const BAD = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED", "STARTUP_FAILURE"];
-function checksOf(rollup) {
-  const runs = (rollup ?? []).filter((c) => (c.conclusion ?? c.state) !== "SKIPPED");
-  if (!runs.length) return null;
-  if (runs.some((c) => BAD.includes(c.conclusion) || BAD.includes(c.state))) return "failing";
-  if (runs.some((c) => (c.status && c.status !== "COMPLETED") || c.state === "PENDING" || c.state === "EXPECTED")) return "running";
-  return "passing";
-}
-// A pull request's CI in words: its state, and how far along its checks are.
-function ciOf(rollup) {
-  const state = checksOf(rollup);
-  if (!state) return { state: null, text: "No CI checks yet" };
-  const runs = (rollup ?? []).filter((c) => (c.conclusion ?? c.state) !== "SKIPPED");
-  const failed = runs.filter((c) => BAD.includes(c.conclusion) || BAD.includes(c.state)).length;
-  const done = runs.filter((c) => c.status === "COMPLETED" || (c.state && c.state !== "PENDING" && c.state !== "EXPECTED")).length;
-  if (state === "failing") return { state, text: `CI failing · ${failed} of ${runs.length} failed` };
-  if (state === "running") return { state, text: `CI running · ${done} of ${runs.length} done` };
-  return { state, text: `CI passing · ${runs.length} of ${runs.length}` };
+// owner/name of a GitHub remote URL (ssh or https), else null.
+function repoOf(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? "").trim());
+  return m ? { owner: m[1], name: m[2] } : null;
 }
 
-// A tracker's priority in a label or a "Priority:" line, as a rank: lower comes first.
-function priorityRank(text) {
-  const t = String(text ?? "").toLowerCase();
+const BAD = ["FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED", "STARTUP_FAILURE"];
+const runsOf = (pr) => (pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [])
+  .filter((c) => (c.conclusion ?? c.state) !== "SKIPPED" && c.conclusion !== "NEUTRAL");
+// A pull request's CI in words: its state, and how far along its checks are.
+function ciOf(pr) {
+  const runs = runsOf(pr);
+  if (!runs.length) return { state: null, text: "No CI checks" };
+  const failed = runs.filter((c) => BAD.includes(c.conclusion) || BAD.includes(c.state)).length;
+  const pending = runs.filter((c) => (c.status && c.status !== "COMPLETED") || c.state === "PENDING" || c.state === "EXPECTED").length;
+  const done = runs.length - pending;
+  if (failed) return { state: "failing", text: `CI failing · ${failed} of ${runs.length} failed` };
+  if (pending) return { state: "running", text: `CI running · ${done} of ${runs.length} done` };
+  return { state: "passing", text: `CI passing · ${runs.length} of ${runs.length}` };
+}
+const REVIEW = { APPROVED: "approved", CHANGES_REQUESTED: "changes requested", REVIEW_REQUIRED: "review required" };
+
+// A priority label as a rank: lower comes first.
+function priorityRank(labels) {
+  const t = labels.join(" ").toLowerCase();
   if (/\b(p0|urgent|critical)\b/.test(t)) return 0;
   if (/\b(p1|high)\b/.test(t)) return 1;
   if (/\b(p2|medium|normal)\b/.test(t)) return 2;
@@ -92,14 +95,17 @@ function priorityRank(text) {
   return 2.5;
 }
 
+const issueOfBranch = (name) => BRANCH_ISSUE.exec(name ?? "")?.[1] ?? null;
+const labelsOf = (i) => (i.labels?.nodes ?? []).map((l) => l.name);
+
 export default class WorkBoard extends View {
   init(_props, cx) {
     Object.assign(this, EMPTY());
-    this.error = null; this.root = null; this.kept = {};
+    this.error = null; this.github = null; this.root = null; this.kept = {};
+    try { this.doneOpen = Boolean(localStorage.getItem("doneOpen")); } catch { this.doneOpen = false; }
     this.refresh(cx, true);
-    // git and local files are cheap; GitHub goes on the slower beat.
-    cx.timer.every(15000, (cx) => this.refresh(cx, false));
-    cx.timer.every(60000, (cx) => this.refresh(cx, true));
+    cx.timer.every(LOCAL_MS, (cx) => this.refresh(cx, false));
+    cx.timer.every(GITHUB_MS, (cx) => { if (window()?.visible !== false) this.refresh(cx, true); });
   }
 
   folder() {
@@ -109,91 +115,20 @@ export default class WorkBoard extends View {
     return pane?.cwd || f?.cwd || spaces().find((s) => s.active)?.folder || null;
   }
 
-  // Every issue key in a commit subject or title. A squash merge's trailing "(#57)" is the
-  // pull request's number, not an issue.
-  keysIn(text) {
-    const re = new RegExp(this.cfg.ref, "gi");
-    const clean = String(text ?? "").replace(/\s*\(#\d+\)\s*$/, "");
-    return [...new Set([...clean.matchAll(re)].map(keyOf))];
-  }
-  // A title read as its sentence: no conventional-commit type, issue handle or PR number.
-  plain(title) {
-    let s = String(title ?? "").replace(/\s*\(#\d+\)\s*$/, "").replace(/^[a-z]+(\([^)]*\))?!?:\s*/, "");
-    s = s.replace(new RegExp(`\\s*\\(${this.cfg.ref}\\)\\s*$`, "i"), "");
-    return s;
-  }
-  label(key) { return `${this.cfg.prefix}${key}`; }
-
   keep(root) {
     const snap = Object.fromEntries(KEPT.map((k) => [k, this[k]]));
     this.kept[root] = snap;
-    try { localStorage.setItem(`board:${root}`, JSON.stringify(snap)); } catch { /* a convenience only */ }
+    try { localStorage.setItem(`board2:${root}`, JSON.stringify(snap)); } catch { /* a convenience only */ }
   }
   restore(root) {
     let snap = this.kept[root];
-    if (!snap) try { snap = JSON.parse(localStorage.getItem(`board:${root}`) || "null"); } catch { snap = null; }
+    if (!snap) try { snap = JSON.parse(localStorage.getItem(`board2:${root}`) || "null"); } catch { snap = null; }
     Object.assign(this, EMPTY(), snap ?? {});
     return Boolean(snap);
   }
 
-  watch(dir, cx) {
-    if (this.watched === dir) return;
-    this.watched = dir;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.watched === dir) {
-          await watchFolder(dir);
-          if (this.watched === dir) await this.readStatus(cx);
-        }
-      } catch { this.watched = null; }
-    });
-  }
-
-  async readStatus(cx) {
-    if (!this.root) return;
-    const text = await readTextFile(`${this.root}/.claude/local/work-status.json`).catch(() => null);
-    try { this.status = text ? JSON.parse(text) : { issues: {} }; } catch { /* mid-write: keep the last one */ }
-    this.status.issues ??= this.status.cvs ?? {};
-    cx.notify();
-  }
-
-  // Ready issues and titles from trackers that cost nothing to read.
-  async readTracker(root, github) {
-    const { tracker, ready } = this.cfg;
-    if (tracker === "github") {
-      if (!github) return; // Read on the slower beat; keep the last list until then.
-      const r = await exec("gh", ["issue", "list", "--state", "open", "--limit", "100", "--json", "number,title,labels,createdAt,assignees,url"], { cwd: root }).catch(() => null);
-      if (r?.code !== 0) return;
-      const out = {};
-      for (const i of JSON.parse(r.stdout)) {
-        const labels = (i.labels ?? []).map((l) => l.name);
-        out[String(i.number)] = {
-          title: i.title, ready: Boolean(ready) && labels.includes(ready), priority: priorityRank(labels.join(" ")), created: i.createdAt,
-          labels, assigned: (i.assignees ?? []).length > 0, url: i.url,
-        };
-      }
-      this.tracker = out;
-    } else if (tracker === "local") {
-      const r = await exec("find", [`${root}/.scratch`, "-path", "*/issues/*.md", "-type", "f"], { cwd: root }).catch(() => null);
-      if (r?.code !== 0) { this.tracker = {}; return; }
-      const out = {};
-      for (const path of r.stdout.split("\n").filter(Boolean).slice(0, 300)) {
-        const m = /\.scratch\/([^/]+)\/issues\/(\d+)-[^/]*\.md$/.exec(path);
-        if (!m) continue;
-        const text = await readTextFile(path).catch(() => "");
-        const status = /^Status:\s*(.+)$/im.exec(text)?.[1]?.trim() ?? "";
-        const title = /^#\s+(.+)$/m.exec(text)?.[1]?.trim() ?? path.split("/").pop().replace(/^\d+-|\.md$/g, "").replace(/-/g, " ");
-        out[`${m[1]}/${m[2]}`.toLowerCase()] = {
-          title, ready: Boolean(ready) && status.toLowerCase() === ready.toLowerCase(),
-          priority: priorityRank(/^Priority:\s*(.+)$/im.exec(text)?.[1]), created: "",
-        };
-      }
-      this.tracker = out;
-    } else this.tracker = {};
-  }
-
   refresh(cx, github) {
-    // The 60s GitHub tick lands on a 15s tick that is still running: keep it for the next one.
+    // A GitHub tick that lands on a running local one is kept for when that one ends.
     if (this.loading) { if (github) this.githubDue = true; return; }
     if (this.githubDue) { github = true; this.githubDue = false; }
     const cwd = this.folder();
@@ -201,136 +136,236 @@ export default class WorkBoard extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        // The main checkout, even when the pane sits in a worktree: the status file lives there.
+        // The main checkout, even when the pane sits in a worktree.
         const common = await exec("git", [...READ, "rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
         if (common.code !== 0) { this.error = "Not a git repository"; this.root = null; return; }
         const root = common.stdout.trim().replace(/\/\.git\/?$/, "");
         if (root !== this.root) {
           if (this.root) this.keep(this.root);
           // A kept reading counts as loaded: it shows at once while a fresh one runs.
-          this.loaded = this.restore(root) ? root : null; this.error = null; github = true;
+          this.loaded = this.restore(root) ? root : null; this.error = null; this.github = null; github = true;
           this.root = root; cx.notify();
         }
-        const own = await readTextFile(`${root}/.claude/work-board.json`).then((t) => (t ? JSON.parse(t) : {})).catch(() => ({}));
-        this.cfg = configOf(own);
-        this.setUp = await readTextFile(`${root}/docs/agents/issue-tracker.md`).then((t) => t != null).catch(() => false);
-        // Known to be set up: draw the loading state now, while git and gh are still running.
-        cx.notify();
-        const git = (args) => exec("git", [...READ, ...args], { cwd: root });
-        this.watch(`${root}/.claude/local`, cx);
-        await this.readStatus(cx);
+        const git = (args, at = root) => exec("git", [...READ, ...args], { cwd: at });
+        const remote = await git(["remote", "get-url", "origin"]);
+        this.repo = remote.code === 0 ? repoOf(remote.stdout) : null;
+        if (!this.repo) { this.error = "This repository has no GitHub remote named origin."; return; }
 
-        let base = own.base;
-        if (!base) {
-          const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
-          base = head.code === 0 ? head.stdout.trim().replace(/^origin\//, "") : "main";
-        }
-        this.base = base;
-        const skip = new Set([base, ...this.cfg.skip_branches]);
-
+        // Local branches named for an issue, with their worktree and whether they are pushed.
         const trees = {};
-        const wt = await git(["worktree", "list", "--porcelain"]);
         let path = null;
-        for (const line of wt.stdout.split("\n")) {
+        for (const line of (await git(["worktree", "list", "--porcelain"])).stdout.split("\n")) {
           if (line.startsWith("worktree ")) path = line.slice(9);
           else if (line.startsWith("branch refs/heads/") && path) trees[line.slice(18)] = path;
         }
-        const refs = await git(["for-each-ref", "refs/heads", "--format=%(refname:short)%09%(objectname)"]);
+        this.trees = trees;
+        const refs = await git(["for-each-ref", "refs/heads", "refs/remotes/origin", "--format=%(refname)%09%(objectname)"]);
+        const sha = {};
+        for (const line of refs.stdout.split("\n").filter(Boolean)) { const [ref, s] = line.split("\t"); sha[ref] = s; }
         const branches = [];
-        for (const line of refs.stdout.split("\n").filter(Boolean)) {
-          const [name, sha] = line.split("\t");
-          if (skip.has(name)) continue;
-          const log = await git(["log", "--format=%s", `origin/${base}..${name}`]);
-          const subjects = log.code === 0 ? log.stdout.split("\n").filter(Boolean) : [];
-          const remote = await git(["rev-parse", "-q", "--verify", `refs/remotes/origin/${name}`]);
+        for (const ref of Object.keys(sha).filter((r) => r.startsWith("refs/heads/"))) {
+          const name = ref.slice(11), remoteSha = sha[`refs/remotes/origin/${name}`];
           let dirty = 0;
-          if (trees[name]) {
-            const st = await exec("git", [...READ, "status", "--porcelain"], { cwd: trees[name] }).catch(() => null);
+          if (trees[name] && issueOfBranch(name)) {
+            const st = await git(["status", "--porcelain"], trees[name]).catch(() => null);
             dirty = st?.code === 0 ? st.stdout.split("\n").filter(Boolean).length : 0;
           }
-          branches.push({
-            name, ahead: subjects.length, subject: subjects[0] ?? "", keys: this.keysIn(subjects.join("\n") + "\n" + name),
-            pushed: remote.code !== 0 ? "no" : remote.stdout.trim() === sha ? "yes" : "behind", worktree: trees[name] ?? null, dirty,
-          });
+          branches.push({ name, pushed: !remoteSha ? "no" : remoteSha === sha[ref] ? "yes" : "behind", worktree: trees[name] ?? null, dirty });
         }
         this.branches = branches;
 
         if (github) {
-          const fields = "number,title,headRefName,url,isDraft,statusCheckRollup" + (this.cfg.tracker === "github" ? ",closingIssuesReferences" : "");
-          const open = await exec("gh", ["pr", "list", "--state", "open", "--limit", "30", "--json", fields], { cwd: root }).catch(() => null);
-          if (open?.code === 0) this.open = JSON.parse(open.stdout);
-          const merged = await exec("gh", ["pr", "list", "--state", "merged", "--limit", "10", "--json", "number,title,headRefName,url,mergedAt"], { cwd: root }).catch(() => null);
-          if (merged?.code === 0) this.merged = JSON.parse(merged.stdout);
-          this.github = open?.code === 0 ? null : "gh could not list pull requests";
+          const r = await exec("gh", ["api", "graphql", "-F", `owner=${this.repo.owner}`, "-F", `name=${this.repo.name}`, "-f", `query=${QUERY}`], { cwd: root })
+            .catch((e) => ({ code: 1, stderr: String(e) }));
+          let data = null;
+          try { data = r.code === 0 ? JSON.parse(r.stdout)?.data?.repository : null; } catch { data = null; }
+          if (data) {
+            this.open = data.open.nodes; this.closed = data.closed.nodes; this.prs = data.prs.nodes;
+            this.github = null; this.checked = Date.now();
+          } else this.github = `GitHub: ${(r.stderr || r.stdout || "no answer").trim().split("\n").pop()}`;
         }
-        await this.readTracker(root, github);
-        this.error = null; this.checked = Date.now(); this.loaded = root;
+        this.error = null; this.loaded = root;
         this.keep(root);
       } catch (e) { this.error = String(e); }
       finally {
         this.loading = false; cx.notify();
-        // The focus moved to another folder while this ran: read that one now.
-        if (this.folder() !== cwd) this.refresh(cx, false);
+        // The focus moved to another folder while this ran, or GitHub came due: go again.
+        if (this.folder() !== cwd || this.githubDue) this.refresh(cx, false);
       }
     });
   }
 
-  // Marks a GitHub issue ready for an agent, or declines it, then reads the tracker again.
-  // The row changes at once; a failed gh call puts it back on the next read.
-  act(key, what, cx) {
-    const issue = this.tracker[key];
-    if (!issue || this.busy?.[key]) return;
+  // Runs gh on one issue, then reads GitHub again. The row changes at once; a failed call
+  // puts it back on the next read.
+  act(issue, what, cx) {
+    const key = String(issue.number);
+    if (this.busy?.[key]) return;
     (this.busy ??= {})[key] = what;
     this.confirm = null;
-    const ready = this.cfg.ready || "ready-for-agent", root = this.root;
-    const others = issue.labels.filter((l) => TRIAGE.includes(l) && l !== ready);
+    const root = this.root, labels = labelsOf(issue);
     cx.spawn(async (cx) => {
+      const gh = (args) => exec("gh", args, { cwd: root }).catch((e) => ({ code: 1, stderr: String(e) }));
       let r;
       if (what === "ready") {
-        r = await exec("gh", ["issue", "edit", key, "--add-label", ready, ...others.flatMap((l) => ["--remove-label", l])], { cwd: root }).catch((e) => ({ code: 1, stderr: String(e) }));
-        if (r.code === 0) { issue.ready = true; issue.labels = [...issue.labels.filter((l) => !others.includes(l)), ready]; }
+        const others = labels.filter((l) => TRIAGE.includes(l) && l !== READY);
+        r = await gh(["issue", "edit", key, "--add-label", READY, ...others.flatMap((l) => ["--remove-label", l])]);
+        if (r.code === 0) issue.labels = { nodes: [...labels.filter((l) => !others.includes(l)), READY].map((name) => ({ name })) };
+      } else if (what === "close") {
+        r = await gh(["issue", "close", key, "--reason", "completed"]);
+        if (r.code === 0) this.open = this.open.filter((i) => i !== issue);
       } else {
-        r = await exec("gh", ["issue", "close", key, "--reason", "not planned", "--comment", "Declined from the Herdr work board."], { cwd: root }).catch((e) => ({ code: 1, stderr: String(e) }));
+        r = await gh(["issue", "close", key, "--reason", "not planned", "--comment", "Declined from the Herdr work board."]);
         if (r.code === 0) {
           // The label is the repo's record of a no; a repo without it still has the issue closed.
-          const all = issue.labels.filter((l) => TRIAGE.includes(l));
-          await exec("gh", ["issue", "edit", key, "--add-label", this.cfg.declined || "wontfix", ...all.flatMap((l) => ["--remove-label", l])], { cwd: root }).catch(() => null);
-          delete this.tracker[key];
+          const triage = labels.filter((l) => TRIAGE.includes(l));
+          await gh(["issue", "edit", key, "--add-label", DECLINED, ...triage.flatMap((l) => ["--remove-label", l])]);
+          this.open = this.open.filter((i) => i !== issue);
         }
       }
-      this.actError = r.code === 0 ? null : `${this.label(key)}: ${(r.stderr || r.stdout || "gh failed").trim().split("\n").pop()}`;
+      this.actError = r.code === 0 ? null : `#${key}: ${(r.stderr || r.stdout || "gh failed").trim().split("\n").pop()}`;
       delete this.busy[key];
       cx.notify();
       this.refresh(cx, true);
     });
   }
 
-  // Open issues not on a card: by priority, then newest.
-  backlog(shown) {
-    return Object.entries(this.tracker).filter(([k]) => !shown.has(k))
-      .sort(([ka, a], [kb, b]) => a.priority - b.priority || byKey(kb, ka));
+  // Herdr panes in this repository (any of its worktrees), by branch.
+  panesByBranch() {
+    const roots = [this.root, ...Object.values(this.trees)].filter(Boolean);
+    const out = {};
+    for (const p of panes()) {
+      if (!p.branch || !p.cwd || !roots.some((r) => p.cwd === r || p.cwd.startsWith(r + "/"))) continue;
+      (out[p.branch] ??= []).push(p);
+    }
+    return out;
   }
 
-  // An open issue nobody is on, as a card: its title in full, its triage state and labels, and
-  // on hover the buttons that mark it ready or decline it.
-  issueCard([key, i], t) {
-    const id = key.replace(/[^a-z0-9]/gi, "-"), busy = this.busy?.[key], confirming = this.confirm === key;
-    const role = i.labels.find((l) => TRIAGE.includes(l));
-    const state = i.assigned ? "In progress" : TRIAGE_NAMES[role] ?? "Open";
-    const color = i.assigned ? t.working : role === "ready-for-agent" ? t.done : role === "ready-for-human" ? t.blocked : role === "needs-info" ? t.idle : t.dim;
-    // priority:medium, area:auth → "medium · auth"; the type and triage labels say nothing new here.
-    const tags = i.labels.filter((l) => /^(priority|area):/.test(l)).map((l) => l.split(":")[1]);
-    const shown = this.hovered === key || confirming || Boolean(busy);
-    const button = (bid, text, danger, onClick) => div().id(bid).flex_none().h(20).px(8).flex().items_center().rounded(4).border_1()
-      .border_color(danger ? t.blocked : t.border).text_size(11).text_color(danger ? t.blocked : t.muted).cursor_pointer().hover((s) => s.bg(t.raised))
+  // Every open issue with what is known of its work: branches, pull requests, agents.
+  rows() {
+    const byNumber = Object.fromEntries(this.open.map((i) => [String(i.number), { issue: i, branches: new Set(), prs: new Map() }]));
+    const at = (n) => byNumber[String(n)];
+    for (const r of Object.values(byNumber)) {
+      for (const b of r.issue.linkedBranches?.nodes ?? []) if (b.ref?.name) r.branches.add(b.ref.name);
+      for (const pr of r.issue.closedByPullRequestsReferences?.nodes ?? []) r.prs.set(pr.number, pr);
+    }
+    for (const b of this.branches) at(issueOfBranch(b.name))?.branches.add(b.name);
+    for (const pr of this.prs) {
+      const r = at(issueOfBranch(pr.headRefName));
+      if (r && !r.prs.has(pr.number)) r.prs.set(pr.number, pr);
+    }
+    for (const r of Object.values(byNumber)) for (const pr of r.prs.values()) if (pr.state !== "CLOSED") r.branches.add(pr.headRefName);
+    return byNumber;
+  }
+
+  // One card per issue that has a branch, the most pressing first.
+  cards(rows, now) {
+    const t = theme(), local = Object.fromEntries(this.branches.map((b) => [b.name, b])), byBranch = this.panesByBranch();
+    const out = [];
+    for (const [key, r] of Object.entries(rows)) {
+      if (!r.branches.size) continue;
+      const prs = [...r.prs.values()];
+      const open = prs.find((p) => p.state === "OPEN");
+      const merged = prs.filter((p) => p.state === "MERGED").sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))[0];
+      const agentPanes = [...r.branches].flatMap((b) => byBranch[b] ?? []).filter((p) => p.status);
+      const blocked = agentPanes.find((p) => p.status === "blocked");
+      const working = agentPanes.find((p) => p.status === "working");
+      const agent = blocked ?? working ?? agentPanes[0] ?? null;
+      const branch = [...r.branches].map((b) => local[b]).find(Boolean) ?? null;
+
+      let stage, color, rank, spin = false, detail = "";
+      const who = agent ? (agent.name || agent.program?.name || agent.app || "agent") : "";
+      if (blocked) { stage = "Waiting on you"; color = t.blocked; rank = 0; detail = who; }
+      else if (working) { stage = "Agent working"; color = t.working; rank = 1; spin = true; detail = who; }
+      else if (open) {
+        const ci = ciOf(open).state;
+        stage = open.isDraft ? "Draft pull request" : "Pull request open"; rank = 2;
+        color = ci === "failing" ? t.blocked : ci === "running" ? t.working : t.done;
+        detail = REVIEW[open.reviewDecision] ?? "";
+      } else if (merged) { stage = "Merged, issue still open"; color = t.done; rank = 2.5; detail = `#${merged.number} · ${span(now - Date.parse(merged.mergedAt))} ago`; }
+      else { stage = "In progress"; color = t.idle; rank = 3; detail = agent ? `${who} · ${agent.status}` : ""; }
+
+      const facts = [];
+      if (branch) {
+        facts.push(branch.name, branch.pushed === "yes" ? "pushed" : branch.pushed === "behind" ? "push pending" : "not pushed");
+        if (branch.dirty) facts.push(`${branch.dirty} uncommitted`);
+      } else facts.push([...r.branches][0]);
+      out.push({ key, issue: r.issue, stage, color, rank, spin, detail, facts, pr: open ?? null, merged: open ? null : merged ?? null, ci: open ? ciOf(open) : null, pane: agent ?? null, branch });
+    }
+    return out.sort((a, b) => a.rank - b.rank || Number(b.key) - Number(a.key));
+  }
+
+  // The pane to jump to: the issue's agent, else one in its worktree.
+  paneFor(card) {
+    if (card.pane) return card.pane;
+    const dir = card.branch?.worktree;
+    return dir ? panes().find((p) => p.cwd && (p.cwd === dir || p.cwd.startsWith(dir + "/"))) ?? null : null;
+  }
+
+  // When an agent on this repository stops working, GitHub may have changed: ask now.
+  watchAgents(cx) {
+    const byBranch = this.panesByBranch();
+    const working = new Set(Object.values(byBranch).flat().filter((p) => p.status === "working").map((p) => p.pane));
+    const stopped = [...(this.working ?? [])].some((p) => !working.has(p));
+    this.working = working;
+    if (stopped) this.refresh(cx, true);
+  }
+
+  button(id, text, t, { danger = false, strong = false } = {}, onClick) {
+    return div().id(id).flex_none().h(20).px(8).flex().items_center().rounded(4).border_1()
+      .border_color(danger ? t.blocked : t.border).text_size(11).text_color(danger ? t.blocked : strong ? t.foreground : t.muted)
+      .cursor_pointer().hover((s) => s.bg(t.raised))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); }).child(text);
-    return v_flex().id(`backlog-${id}`).flex_none().p(10).gap(5).rounded(8).bg(t.surface).border_1().border_color(confirming ? t.blocked : t.border)
+  }
+  opener(id, text, url, t, strong) {
+    return this.button(id, text, t, { strong }, (cx) => cx.spawn(async () => { await exec("open", [url]).catch(() => null); }));
+  }
+
+  card(c, t) {
+    const pane = this.paneFor(c), id = c.key, busy = this.busy?.[c.key];
+    return v_flex().id(`issue-${id}`).flex_none().p(10).gap(5).rounded(8).bg(t.surface).border_1().border_color(c.rank === 0 ? c.color : t.border)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        if (pane) run("pane.focus", { pane: pane.pane });
+        else cx.spawn(async () => { await exec("open", [c.issue.url]).catch(() => null); });
+      })
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_none().font_semibold().text_color(t.muted).child(`#${c.key}`))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(c.issue.title)))
+      .child(h_flex().h(20).gap(6).items_center()
+        .child(div().w(12).flex_none().text_color(c.color).when(c.spin, (el) => el.frames(SPIN, 90)).when(!c.spin, (el) => el.child("●")))
+        .child(div().flex_none().text_color(c.color).child(c.stage))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(c.detail))
+        .when(Boolean(busy), (el) => el.child(div().flex_none().text_color(t.dim).frames(SPIN, 90)))
+        .when(Boolean(c.merged) && !busy, (el) => el.child(this.button(`close-${id}`, "Close issue", t, { strong: true }, (cx) => this.act(c.issue, "close", cx)))))
+      .when(Boolean(c.pr), (el) => {
+        const ciColor = c.ci?.state === "failing" ? t.blocked : c.ci?.state === "running" ? t.working : c.ci?.state === "passing" ? t.done : t.dim;
+        return el.child(h_flex().gap(6).items_center().text_size(11)
+          .child(div().w(12).flex_none().text_color(ciColor).when(c.ci?.state === "running", (e) => e.frames(SPIN, 90)).when(c.ci?.state !== "running", (e) => e.child("●")))
+          .child(div().flex_1().min_w(0).truncate().text_color(ciColor).child(c.ci?.text ?? ""))
+          .child(this.opener(`open-${id}`, `Open #${c.pr.number} ↗`, c.pr.url, t, true)));
+      })
+      .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(c.facts.join(" · ")))
+        .when(Boolean(c.merged), (e) => e.child(this.opener(`pr-${id}`, `#${c.merged.number} ↗`, c.merged.url, t, false))));
+  }
+
+  // An open issue nobody is on: its title in full, its triage state and labels, and on hover
+  // the buttons that mark it ready or decline it.
+  issueCard(i, t) {
+    const key = String(i.number), busy = this.busy?.[key], confirming = this.confirm === key, labels = labelsOf(i);
+    const role = labels.find((l) => TRIAGE.includes(l));
+    const state = TRIAGE_NAMES[role] ?? "Open";
+    const color = role === READY ? t.done : role === "ready-for-human" ? t.blocked : role === "needs-info" ? t.idle : t.dim;
+    // priority:medium, area:auth → "medium · auth"; the type and triage labels say nothing new here.
+    const tags = labels.filter((l) => /^(priority|area):/.test(l)).map((l) => l.split(":")[1]);
+    const shown = this.hovered === key || confirming || Boolean(busy);
+    return v_flex().id(`backlog-${key}`).flex_none().p(10).gap(5).rounded(8).bg(t.surface).border_1().border_color(confirming ? t.blocked : t.border)
       .cursor_pointer().hover((s) => s.bg(t.hover))
       .on_hover((over, cx) => { if (over) this.hovered = key; else if (this.hovered === key) this.hovered = null; cx.notify(); })
       .on_click((_e, cx) => { cx.spawn(async () => { await exec("open", [i.url]).catch(() => null); }); })
       .child(h_flex().gap(8).items_start()
-        .child(div().flex_none().font_semibold().text_color(t.muted).child(this.label(key)))
+        .child(div().flex_none().font_semibold().text_color(t.muted).child(`#${key}`))
         .child(div().flex_1().min_w(0).font_semibold().child(i.title)))
       // A fixed-height line, so the buttons appearing on hover move nothing.
       .child(h_flex().h(20).gap(6).items_center()
@@ -338,147 +373,43 @@ export default class WorkBoard extends View {
         .child(div().flex_none().text_color(color).child(state))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(tags.join(" · ")))
         .when(Boolean(busy), (el) => el.child(div().flex_none().text_color(t.dim).frames(SPIN, 90)))
-        .when(shown && !busy && !i.ready && !confirming, (el) => el.child(button(`ready-${id}`, "Ready", false, (cx) => this.act(key, "ready", cx))))
-        .when(shown && !busy, (el) => el.child(button(`decline-${id}`, confirming ? "Decline?" : "Decline", confirming, (cx) => {
-          if (confirming) return this.act(key, "decline", cx);
+        .when(shown && !busy && role !== READY && !confirming, (el) => el.child(this.button(`ready-${key}`, "Ready", t, {}, (cx) => this.act(i, "ready", cx))))
+        .when(shown && !busy, (el) => el.child(this.button(`decline-${key}`, confirming ? "Decline?" : "Decline", t, { danger: confirming }, (cx) => {
+          if (confirming) return this.act(i, "decline", cx);
           this.confirm = key; cx.notify();
           // A second click within a few seconds declines; otherwise the button goes back.
           cx.timer.after(4000, (cx) => { if (this.confirm === key) { this.confirm = null; cx.notify(); } });
         }))));
   }
 
-  // One card per issue in flight, the most pressing first.
-  cards(now) {
-    const rows = {};
-    const row = (k) => (rows[k] ??= { key: k, agents: [], branch: null, pr: null, merged: null });
-    for (const [k, s] of Object.entries(this.status.issues ?? {})) {
-      const r = row(k);
-      r.title = s.title; r.note = s.note; r.waiting = s.waiting; r.named = s.branch; r.queued = s.queued;
-      r.agents = Object.entries(s.agents ?? {}).map(([name, a]) => ({ name, ...a }));
-    }
-    for (const b of this.branches) {
-      const owners = b.keys.length ? b.keys : Object.keys(rows).filter((k) => rows[k].named === b.name);
-      for (const k of owners) row(k).branch ??= b;
-    }
-    const prKeys = (pr) => [...new Set([...this.keysIn(pr.title), ...this.keysIn(pr.headRefName), ...(pr.closingIssuesReferences ?? []).map((i) => String(i.number))])];
-    for (const pr of this.open) for (const k of prKeys(pr)) row(k).pr = pr;
-    for (const pr of this.merged) {
-      if (now - Date.parse(pr.mergedAt) > MERGED_FOR) continue;
-      for (const k of prKeys(pr)) row(k).merged ??= pr;
-    }
-
-    const t = theme(), out = [];
-    for (const r of Object.values(rows)) {
-      // An agent started before the issue's pull request merged is over, whatever its stop event
-      // left behind: one that never reported idle must not hide the merge.
-      const mergedAt = r.merged ? Date.parse(r.merged.mergedAt) : -Infinity;
-      const running = r.agents.filter((a) => a.state === "running" && Date.parse(a.since) >= mergedAt)
-        .sort((a, b) => (a.since < b.since ? 1 : -1))[0];
-      const last = r.agents.slice().sort((a, b) => (a.since < b.since ? 1 : -1))[0];
-      const b = r.branch;
-      let stage, color, rank, detail = "", spin = false;
-      if (r.waiting) { stage = "Waiting on you"; color = t.blocked; rank = 0; detail = r.waiting.question; }
-      else if (running) { stage = running.stage; color = t.working; rank = 1; spin = true; detail = `${running.name} · ${span(now - Date.parse(running.since))}`; }
-      else if (r.pr) {
-        const checks = checksOf(r.pr.statusCheckRollup);
-        stage = r.pr.isDraft ? "Draft pull request" : "Pull request open"; rank = 2;
-        color = checks === "failing" ? t.blocked : checks === "running" ? t.working : t.done;
-        detail = `#${r.pr.number}`;
-      } else if (b && b.ahead > 0) {
-        stage = last ? `${last.stage} finished` : b.pushed === "yes" ? "Pushed, no pull request" : "Committed, not pushed";
-        color = t.done; rank = 3; detail = last ? `${last.name} · idle ${span(now - Date.parse(last.since))}` : "";
-      } else if (r.merged) { stage = "Merged"; color = t.dim; rank = 5; detail = `#${r.merged.number} · ${span(now - Date.parse(r.merged.mergedAt))} ago`; }
-      else if (last) { stage = `${last.stage} finished`; color = t.idle; rank = 4; detail = `${last.name} · idle ${span(now - Date.parse(last.since))}`; }
-      // Lined up for this session and not begun: after the work in flight, in the order queued.
-      else if (r.queued) { stage = "Queued"; color = t.idle; rank = 4.5; }
-      else if (r.title || r.note) { stage = "Not started"; color = t.dim; rank = 4; }
-      else continue;
-      // An issue whose work merged and whose agents are long idle is history, not work in flight.
-      if (rank === 4 && last && !b && now - Date.parse(last.since) > MERGED_FOR) continue;
-      const title = this.tracker[r.key]?.title || r.title || this.plain(r.pr?.title) || this.plain(r.merged?.title) || this.plain(b?.subject) || last?.about || "";
-      const facts = [];
-      if (b && rank !== 5) {
-        facts.push(b.name, `${b.ahead} commit${b.ahead === 1 ? "" : "s"}`);
-        facts.push(b.pushed === "yes" ? "pushed" : b.pushed === "behind" ? "push pending" : "not pushed");
-        if (b.dirty) facts.push(`${b.dirty} uncommitted`);
-      } else if (r.named && rank !== 5) facts.push(r.named);
-      // The pull request's CI shows whatever stage the issue is at: a fix agent can be running on one.
-      const ci = r.pr ? ciOf(r.pr.statusCheckRollup) : null;
-      out.push({ ...r, stage, color, rank, detail, spin, title, facts, ci, url: r.pr?.url ?? r.merged?.url ?? null, since: (running ?? last)?.since ?? "" });
-    }
-    const line = out.filter((c) => c.rank === 4.5).sort((a, b) => (a.queued < b.queued ? -1 : a.queued > b.queued ? 1 : byKey(a.key, b.key)));
-    line.forEach((c, i) => { c.place = i; c.detail = i === 0 ? "next up" : `${i + 1} in line`; });
-
-    // The tracker's ready issues nobody has touched: by priority, then oldest.
-    const ready = Object.entries(this.tracker).filter(([k, i]) => i.ready && !rows[k])
-      .sort(([ka, a], [kb, b]) => a.priority - b.priority || (a.created && b.created ? (a.created < b.created ? -1 : 1) : byKey(ka, kb)))
-      .slice(0, READY_SHOWN);
-    ready.forEach(([key, i], n) => out.push({ key, agents: [], stage: "Ready", color: t.dim, rank: 4.6, place: n, detail: "", spin: false, title: i.title, facts: [], ci: null, url: null, since: "" }));
-
-    return out.sort((a, b) => a.rank - b.rank || (a.rank >= 4.5 && a.rank < 5 ? a.place - b.place : byKey(b.key, a.key)));
-  }
-
-  // The pane working in an issue's worktree, to jump to.
-  paneFor(card) {
-    const dir = card.branch?.worktree;
-    return dir ? panes().find((p) => p.cwd && (p.cwd === dir || p.cwd.startsWith(dir + "/"))) ?? null : null;
-  }
-
-  openButton(id, text, url, t, strong) {
-    return div().id(id).flex_none().px(6).py(1).rounded(4).border_1().border_color(t.border).text_color(strong ? t.foreground : t.muted).cursor_pointer()
-      .hover((s) => s.bg(t.raised)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async () => { await exec("open", [url]).catch(() => null); }); })
-      .child(text);
-  }
-
-  card(c, t) {
-    const pane = this.paneFor(c), id = c.key.replace(/[^a-z0-9]/gi, "-");
-    return v_flex().id(`issue-${id}`).flex_none().p(10).gap(5).rounded(8).bg(t.surface).border_1().border_color(c.rank === 0 ? c.color : t.border)
-      .when(Boolean(pane), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => run("pane.focus", { pane: pane.pane })))
-      .child(h_flex().gap(8).items_center()
-        .child(div().flex_none().font_semibold().text_color(t.muted).child(this.label(c.key)))
-        .child(div().flex_1().min_w(0).truncate().font_semibold().child(c.title || "Untitled")))
-      .child(h_flex().gap(6).items_center()
-        .child(div().w(12).flex_none().text_color(c.color).when(c.spin, (el) => el.frames(SPIN, 90)).when(!c.spin, (el) => el.child("●")))
-        .child(div().flex_none().text_color(c.color).child(c.stage))
-        .when(Boolean(c.detail) && c.rank !== 0, (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(c.detail))))
-      .when(c.rank === 0, (el) => el.child(div().text_color(t.foreground).child(c.detail)))
-      .when(Boolean(c.note), (el) => el.child(div().text_color(t.muted).child(c.note)))
-      .when(Boolean(c.pr), (el) => {
-        const ciColor = c.ci?.state === "failing" ? t.blocked : c.ci?.state === "running" ? t.working : c.ci?.state === "passing" ? t.done : t.dim;
-        return el.child(h_flex().gap(6).items_center().text_size(11)
-          .child(div().w(12).flex_none().text_color(ciColor).when(c.ci?.state === "running", (e) => e.frames(SPIN, 90)).when(c.ci?.state !== "running", (e) => e.child("●")))
-          .child(div().flex_1().min_w(0).truncate().text_color(ciColor).child(c.ci?.text ?? ""))
-          .child(this.openButton(`open-${id}`, `Open #${c.pr.number} ↗`, c.pr.url, t, true)));
-      })
-      .when(c.facts.length > 0 || (Boolean(c.url) && !c.pr), (el) => el.child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
-        .child(div().flex_1().min_w(0).truncate().child(c.facts.join(" · ")))
-        .when(Boolean(c.url) && !c.pr, (e) => e.child(this.openButton(`pr-${id}`, `#${c.merged?.number}`, c.url, t, false)))));
-  }
-
-  // A merged issue: one line, its pull request a click away.
-  mergedRow(c, t) {
-    return h_flex().id(`merged-${c.key.replace(/[^a-z0-9]/gi, "-")}`).flex_none().h(24).px(8).gap(8).items_center().rounded(6).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { cx.spawn(async () => { await exec("open", [c.url]).catch(() => null); }); })
-      .child(div().flex_none().text_color(t.dim).child(this.label(c.key)))
-      .child(div().flex_1().min_w(0).truncate().child(c.title || "Untitled"))
-      .child(div().flex_none().text_size(11).text_color(t.dim).child(c.detail));
+  // An issue closed as done in the last half day: one line, its pull request (or itself) a click away.
+  doneRow(i, now, t) {
+    const pr = (i.closedByPullRequestsReferences?.nodes ?? []).find((p) => p.state === "MERGED");
+    const url = pr?.url ?? i.url;
+    return h_flex().id(`done-${i.number}`).flex_none().h(24).px(8).gap(8).items_center().rounded(6).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { cx.spawn(async () => { await exec("open", [url]).catch(() => null); }); })
+      .child(div().flex_none().text_color(t.dim).child(`#${i.number}`))
+      .child(div().flex_1().min_w(0).truncate().child(i.title))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(`${pr ? `#${pr.number} · ` : ""}${span(now - Date.parse(i.closedAt))} ago`));
   }
 
   render(cx) {
     // Live data changed what is focused: follow it now rather than on the next tick.
     const folder = this.folder();
     if (folder !== this.lastFolder) { this.lastFolder = folder; this.refresh(cx, false); }
-    const t = theme(), now = Date.now(), cards = this.cards(now);
-    const live = cards.filter((c) => c.rank < 5);
-    const merged = cards.filter((c) => c.rank === 5).sort((a, b) => Date.parse(b.merged.mergedAt) - Date.parse(a.merged.mergedAt)).slice(0, MERGED_SHOWN);
-    const name = this.root ? this.root.split("/").pop() : "";
-    const backlog = this.cfg.tracker === "github" ? this.backlog(new Set(cards.map((c) => c.key))) : [];
+    this.watchAgents(cx);
+    const t = theme(), now = Date.now(), rows = this.rows(), cards = this.cards(rows, now);
+    const onCard = new Set(cards.map((c) => c.key));
+    const backlog = this.open.filter((i) => !onCard.has(String(i.number))).sort((a, b) => {
+      const ra = labelsOf(a).includes(READY) ? 0 : 1, rb = labelsOf(b).includes(READY) ? 0 : 1;
+      return ra - rb || priorityRank(labelsOf(a)) - priorityRank(labelsOf(b)) || b.number - a.number;
+    });
+    const done = this.closed.filter((i) => i.stateReason === "COMPLETED" && now - Date.parse(i.closedAt) < DONE_FOR)
+      .sort((a, b) => Date.parse(b.closedAt) - Date.parse(a.closedAt)).slice(0, DONE_SHOWN);
+    const name = this.repo ? `${this.repo.owner}/${this.repo.name}` : this.root ? this.root.split("/").pop() : "";
     // First load of this repository (not the background refreshes): a spinner, not "Nothing in flight".
-    const first = !this.error && this.setUp !== false && this.loaded !== this.root && (this.loading || !this.root);
-    const empty = this.error || (!this.root && !this.loading ? "No folder"
-      : this.setUp === false ? "This repository has no docs/agents/issue-tracker.md: run init-herdr-work-panel in Claude Code."
-      : "Nothing in flight.");
+    const first = !this.error && this.loaded !== this.root && (this.loading || !this.root);
+    const empty = this.error || (!this.root && !this.loading ? "No folder" : "Nothing in flight.");
     return v_flex().id("work-board").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12)
       .child(h_flex().h(38).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().text_size(13).child("Work in flight"))
@@ -486,14 +417,24 @@ export default class WorkBoard extends View {
         .child(div().id("work-refresh").flex_none().px(6).py(1).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.raised)).on_click((_e, cx) => this.refresh(cx, true)).when(this.loading, (el) => el.frames(SPIN, 90)).when(!this.loading, (el) => el.child("Refresh"))))
       .child(v_flex().id("work-list").flex_1().min_h(0).overflow_y_scroll().p(8).gap(8)
-        .children(live.map((c) => this.card(c, t)))
+        .children(cards.map((c) => this.card(c, t)))
         .when(first, (el) => el.child(h_flex().p(8).gap(6).items_center().text_color(t.dim)
           .child(div().w(12).flex_none().text_color(t.working).frames(SPIN, 90))
           .child(div().child(this.root ? "Loading work…" : "Finding repository…"))))
-        .when(!first && !live.length, (el) => el.child(div().p(8).text_color(t.dim).child(empty)))
-        .when(merged.length > 0, (el) => el.child(div().flex_none().pt(4).px(2).text_size(11).text_color(t.dim).child("Merged")).child(v_flex().flex_none().children(merged.map((c) => this.mergedRow(c, t)))))
-        .when(backlog.length > 0, (el) => el.child(div().flex_none().pt(4).px(2).text_size(11).text_color(t.dim).child(`Open issues · ${backlog.length}`))
-          .children(backlog.map((e) => this.issueCard(e, t))))
+        .when(!first && !cards.length, (el) => el.child(div().p(8).text_color(t.dim).child(empty)))
+        .when(backlog.length > 0 && !this.error, (el) => el.child(div().flex_none().pt(4).px(2).text_size(11).text_color(t.dim).child(`Open issues · ${backlog.length}`))
+          .children(backlog.map((i) => this.issueCard(i, t))))
+        // Done last and folded by default, so a busy day never pushes the work down.
+        .when(done.length > 0, (el) => el.child(h_flex().id("done-toggle").flex_none().h(24).pt(4).px(2).gap(6).items_center().text_size(11).text_color(t.dim)
+          .cursor_pointer().hover((s) => s.text_color(t.muted))
+          .on_click((_e, cx) => {
+            this.doneOpen = !this.doneOpen;
+            try { localStorage.setItem("doneOpen", this.doneOpen ? "1" : ""); } catch { /* a convenience only */ }
+            cx.notify();
+          })
+          .child(div().w(10).flex_none().child(this.doneOpen ? "▾" : "▸"))
+          .child(`Done · ${done.length}`))
+          .when(this.doneOpen, (el) => el.child(v_flex().flex_none().children(done.map((i) => this.doneRow(i, now, t))))))
         .when(Boolean(this.actError), (el) => el.child(div().flex_none().px(2).text_size(11).text_color(t.blocked).child(this.actError)))
         .when(Boolean(this.github), (el) => el.child(div().flex_none().px(2).text_size(11).text_color(t.dim).child(this.github))));
   }
